@@ -1,0 +1,534 @@
+#!/usr/bin/env python3
+"""Install herdr-missing-parts (mods fleet, asks, annotate, restore; layout fleet; keys) into herdr-app windows.
+
+Idempotent: a second run changes nothing. Every file it overwrites or moves is kept first in
+<window>/.product-backups/<time>/ under its own relative path. Windows are named explicitly.
+"""
+import argparse
+import datetime
+import filecmp
+import json
+import os
+import re
+import shutil
+import subprocess
+import sys
+
+ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+MODS_SRC = os.path.join(ROOT, "herdr-mods")
+
+
+def window_home(core):
+    """herdr-app's own folder naming: default is ~/.config/herdr-app, any other core ~/.config/herdr-app-<core>."""
+    return "~/.config/herdr-app" if core == "default" else f"~/.config/herdr-app-{core}"
+
+# Code files only: per-window data (fleet/order.json) is seeded once and never overwritten.
+MODS = {
+    "fleet": ["main.js", "mod.json"],
+    "asks": ["main.js", "mod.json", "product.js", "asks.svg", "decisions.svg", "send.svg"],
+    "annotate": ["main.js", "mod.json", "product.js", "annotate.svg", "comment.svg", "check.svg", "trash.svg", "replies.py"],
+    "restore": ["main.js", "mod.json", "product.js", "restore.py"],
+}
+# Mods this product used to ship -> the mod that replaced them: layouts are rewritten, the old folder goes to backups.
+RETIRED_MODS = {"snapshot-status": "restore"}
+SEEDS = {"mods/fleet/order.json": ("fleet/order.default.json", "fleet/mods/fleet/order.json")}
+SHARED = {"product.js": "shared/product.js"}  # one source, a copy in each mod that imports it
+CONFIG_NAME = "herdr-missing-parts.json"  # per window: where the CLI is and the core
+OLD_CONFIG_NAMES = ["herdr-product.json"]
+KEYS = [("cmd-shift-k", "asks.toggle"), ("cmd-shift-j", "asks.toggle-decisions"),
+        # The old TUI port's keys for the same jobs: review the agent's reply, pick a file.
+        ("cmd-shift-o", "annotate.toggle"), ("cmd-ctrl-o", "annotate.files")]
+# Bindings this product used to install; dropped once the action has its new key, replaced where they block one.
+RETIRED = [("cmd-shift-e", "annotate.toggle"), ("cmd-shift-o", "annotate.menu")]
+LAYOUT = "fleet"
+SHIPPED_LAYOUTS = {"main", "terminals", "win98"}
+
+PANELS = [
+    {"id": "asks", "type": "block", "content": {"mod": "asks"}},
+    {"id": "decisions", "type": "block", "content": {"mod": "asks", "props": {"kind": "decisions"}}},
+    {"id": "annotate", "type": "block", "content": {"mod": "annotate"}},
+]
+BUTTONS = [
+    {"id": "asks-button", "type": "block", "size": {"px": 100}, "content": {"mod": "asks", "props": {"button": True}}},
+    {"id": "decisions-button", "type": "block", "size": {"px": 128},
+     "content": {"mod": "asks", "props": {"button": True, "kind": "decisions"}}},
+    {"id": "annotate-button", "type": "block", "size": {"px": 110}, "content": {"mod": "annotate", "props": {"button": True}}},
+]
+RESTORE_BLOCK = {"id": "restore", "type": "block", "size": {"px": 250}, "content": {"mod": "restore"}}
+TAB_STRIPS = ("sheet-tabs", "tabs", "herdr-glass-tabs")
+
+
+def mod_src(mod, f):
+    """A mod file in the source tree (herdr-mods/) or in the published repo (one gallery folder per mod)."""
+    if os.path.isdir(MODS_SRC):
+        return os.path.join(MODS_SRC, SHARED.get(f, f"{mod}/{f}"))
+    return os.path.join(ROOT, mod, "mods", mod, f)
+
+
+def seed_src(rel):
+    source, published = SEEDS[rel]
+    return os.path.join(MODS_SRC, source) if os.path.isdir(MODS_SRC) else os.path.join(ROOT, published)
+
+
+def core_of(home):
+    base = os.path.basename(home.rstrip("/"))
+    return "default" if base == "herdr-app" else base[len("herdr-app-"):] if base.startswith("herdr-app-") else None
+
+
+def copy(node):
+    return json.loads(json.dumps(node))
+
+
+def find(node, pred):
+    if pred(node):
+        return node
+    for child in node.get("children", []) or []:
+        hit = find(child, pred)
+        if hit:
+            return hit
+    return None
+
+
+def find_parent(node, pred):
+    for i, child in enumerate(node.get("children", []) or []):
+        if pred(child):
+            return node, i
+        hit = find_parent(child, pred)
+        if hit:
+            return hit
+    return None
+
+
+def mod_of(node):
+    return (node.get("content") or {}).get("mod")
+
+
+class Window:
+    def __init__(self, name, home, dry):
+        self.name, self.home, self.dry = name, os.path.expanduser(home), dry
+        self.core = core_of(self.home)
+        self.stamp = datetime.datetime.now().strftime("%Y-%m-%dT%H%M%S")
+        self.backups = 0
+        self.ok = True
+
+    def say(self, text):
+        print(f"{self.name}: {text}")
+
+    def path(self, rel):
+        return os.path.join(self.home, rel)
+
+    def backup(self, rel):
+        """Keeps the window's current file or folder at rel under .product-backups/<time>/rel."""
+        src = self.path(rel)
+        if not os.path.lexists(src) or self.dry:
+            return
+        dst = os.path.join(self.home, ".product-backups", self.stamp, rel)
+        os.makedirs(os.path.dirname(dst), exist_ok=True)
+        (shutil.copytree if os.path.isdir(src) else shutil.copy2)(src, dst, **({"symlinks": True} if os.path.isdir(src) else {}))
+        self.backups += 1
+
+    def write(self, rel, text):
+        """Writes text at rel when it differs; returns True when it changed (or would, in a dry run)."""
+        dst = self.path(rel)
+        if os.path.exists(dst) and open(dst, encoding="utf-8").read() == text:
+            return False
+        if not self.dry:
+            self.backup(rel)
+            os.makedirs(os.path.dirname(dst), exist_ok=True)
+            tmp = os.path.join(os.path.dirname(dst), f".{os.path.basename(dst)}.tmp")
+            with open(tmp, "w", encoding="utf-8") as fh:
+                fh.write(text)
+            os.replace(tmp, dst)
+        return True
+
+    # --- mods and product config
+
+    def install_mods(self):
+        for mod, files in MODS.items():
+            changed = []
+            for f in files:
+                src, rel = mod_src(mod, f), f"mods/{mod}/{f}"
+                dst = self.path(rel)
+                if os.path.exists(dst) and filecmp.cmp(src, dst, shallow=False):
+                    continue
+                changed.append(f)
+                if not self.dry:
+                    self.backup(rel)
+                    os.makedirs(os.path.dirname(dst), exist_ok=True)
+                    tmp = os.path.join(os.path.dirname(dst), f".{f}.tmp")
+                    shutil.copyfile(src, tmp)
+                    os.replace(tmp, dst)
+            self.say(f"mod {mod}: {', '.join(changed) or 'up to date'}")
+        for rel in SEEDS:
+            if not os.path.exists(self.path(rel)):
+                self.say(f"seed {rel}")
+                if not self.dry:
+                    shutil.copyfile(seed_src(rel), self.path(rel))
+
+    def install_config(self):
+        product = {
+            "about": "Written by herdr-missing-parts' bin/herdr-product-install; its mods read it.",
+            "bin": os.path.join(ROOT, "bin"),
+            "core": self.core,
+        }
+        changed = self.write(CONFIG_NAME, json.dumps(product, indent=2, ensure_ascii=False) + "\n")
+        self.say(f"{CONFIG_NAME}: {'written' if changed else 'up to date'}")
+        for old in OLD_CONFIG_NAMES:
+            if os.path.exists(self.path(old)):
+                self.say(f"{old}: replaced by {CONFIG_NAME}, removed (kept in backups)")
+                if not self.dry:
+                    self.backup(old)
+                    os.remove(self.path(old))
+
+    # --- layouts
+
+    def build_fleet(self, main):
+        """The product layout: shipped main with fleet agents, panel buttons, three panels and a status row."""
+        tree = copy(main)
+        tree = {"id": tree.pop("id", "root"), "cloned_from": {"name": "main", "version": herdr_version()}, **tree}
+        agents = find(tree, lambda n: n.get("id") == "agents")
+        if agents is None:
+            raise SystemExit(f"{self.name}: shipped main.json has no 'agents' node; layout not built")
+        agents["content"] = {"mod": "fleet"}
+        hit = find_parent(tree, lambda n: n.get("id") == "tabs")
+        if hit is None:
+            raise SystemExit(f"{self.name}: shipped main.json has no 'tabs' node; layout not built")
+        parent, i = hit
+        strip = parent["children"][i]
+        row = {"id": "tabs", "type": "row", "size": strip.get("size", {"px": 46}), "resizable": False,
+               "children": [{"id": "tab-strip", "type": "block", "window_drag": True, "content": strip["content"]},
+                            *[sheet_style(b) for b in copy(BUTTONS)]]}
+        parent["children"][i] = row
+        wire_panels(tree)
+        hit = find_parent(tree, lambda n: n.get("id") == "work-bottom")
+        status = {"id": "status", "type": "row", "size": {"px": 28}, "resizable": False, "children": [
+            {"id": "workspace-status", "type": "block", "content": {"mod": "workspace-status"}},
+            {**copy(RESTORE_BLOCK), "content": {"mod": "restore", "props": {"bar": True}}}]}
+        if hit:
+            hit[0]["children"][hit[1]] = status
+        else:
+            work = find(tree, lambda n: n.get("id") == "work")
+            work["children"].append(status)
+        return tree
+
+    def install_layout(self):
+        main_path = self.path("layouts/main.json")
+        if not os.path.exists(main_path):
+            self.say("no shipped layouts/main.json (start the window once); layout not built")
+            self.ok = False
+            return
+        tree = self.build_fleet(json.load(open(main_path)))
+        changed = self.write(f"layouts/{LAYOUT}.json", json.dumps(tree, indent=2, ensure_ascii=False) + "\n")
+        self.say(f"layout {LAYOUT}: {'written (from shipped main ' + herdr_version() + ')' if changed else 'up to date'}")
+
+    def wire_layout(self, name):
+        """Adds the product to another personal layout (e.g. herdr-glass): panels, buttons, restore in its status row."""
+        if name in SHIPPED_LAYOUTS:
+            self.say(f"layout {name} is shipped (read-only): not wired")
+            self.ok = False
+            return
+        rel = f"layouts/{name}.json"
+        if not os.path.exists(self.path(rel)):
+            self.say(f"no {rel}: not wired")
+            self.ok = False
+            return
+        tree = json.load(open(self.path(rel)))
+        done = wire_panels(tree) + wire_buttons(tree) + wire_restore(tree)
+        changed = self.write(rel, json.dumps(tree, indent=2, ensure_ascii=False) + "\n")
+        self.say(f"layout {name}: {', '.join(done) if changed else 'already wired'}")
+
+    # --- keys
+
+    def legacy_keys(self, keys):
+        """Global keys of the old TUI annotate port, and keys that run another window's files."""
+        out = []
+        for k, v in keys.get("global", {}).items():
+            argv = v.get("args", {}).get("argv", []) if isinstance(v, dict) else []
+            text = " ".join(map(str, argv))
+            if "annotate/annotate.sh" in text:
+                out.append((k, "old TUI annotate port"))
+            elif re.search(r"\.config/herdr-app[-\w]*", text) and not re.search(re.escape(self.home) + r"(/|$)", text):
+                out.append((k, "points at another window"))
+        return out
+
+    def install_keys(self, prune):
+        rel = "keys.json"
+        if not os.path.exists(self.path(rel)):
+            self.say("no keys.json: keys skipped")
+            return
+        text = open(self.path(rel), encoding="utf-8").read()
+        keys = json.loads(text)
+        notes = []
+        legacy = self.legacy_keys(keys)
+        for k, why in legacy:
+            if prune:
+                del keys["global"][k]
+                notes.append(f"-{k} ({why})")
+            else:
+                notes.append(f"legacy {k} ({why}): kept, --prune-legacy removes it")
+        held = {k for k, _ in legacy} if not prune else set()
+        for key, action in KEYS:
+            bound = keys.setdefault("global", {}).get(key)
+            if (key, bound) in RETIRED:
+                del keys["global"][key]
+                notes.append(f"-{key} (was {bound})")
+                bound = None
+            if bound == action:
+                continue
+            if key in held:
+                notes.append(f"{key} → {action} waits for --prune-legacy")
+                continue
+            if bound is not None:
+                notes.append(f"{key} taken by {json.dumps(bound)[:60]}: not replaced")
+                self.ok = False
+                continue
+            keys["global"][key] = action
+            notes.append(f"+{key} → {action}")
+        for key, action in RETIRED:
+            if keys["global"].get(key) == action and any(keys["global"].get(k) == action for k, a in KEYS if a == action):
+                del keys["global"][key]
+                notes.append(f"-{key} (now {next(k for k, a in KEYS if a == action)})")
+        new = json.dumps(keys, indent=2, ensure_ascii=False) + "\n"
+        if json.loads(new) != json.loads(text):
+            self.write(rel, new)
+        self.say(f"keys: {'; '.join(notes) or 'up to date'}")
+
+    def retire_mods(self):
+        """A retired mod's blocks in the window's own layouts point at its replacement; its folder goes to backups."""
+        layouts = self.path("layouts")
+        for f in sorted(os.listdir(layouts)) if os.path.isdir(layouts) else []:
+            name = f[:-5] if f.endswith(".json") else None
+            if not name or name in SHIPPED_LAYOUTS or name == LAYOUT:
+                continue
+            try:
+                tree = json.load(open(os.path.join(layouts, f)))
+            except ValueError:
+                continue
+            done = rename_retired(tree)
+            if done:
+                self.write(f"layouts/{f}", json.dumps(tree, indent=2, ensure_ascii=False) + "\n")
+                self.say(f"layout {name}: {', '.join(sorted(set(done)))}")
+        for old in RETIRED_MODS:
+            rel = f"mods/{old}"
+            if os.path.isdir(self.path(rel)):
+                self.say(f"mod {old}: replaced by {RETIRED_MODS[old]}, moved to .product-backups/{self.stamp}/{rel}")
+                if not self.dry:
+                    self.backup(rel)
+                    shutil.rmtree(self.path(rel))
+
+    def prune_legacy_dir(self, prune):
+        rel = "annotate"  # the old TUI port: annotate.sh, ctx.py, bin/plannotator-tui…
+        if not os.path.isdir(self.path(rel)):
+            return
+        if not prune:
+            self.say(f"legacy folder {rel}/ (old TUI annotate port): kept, --prune-legacy moves it to backups")
+            return
+        self.say(f"legacy folder {rel}/: moved to .product-backups/{self.stamp}/{rel}")
+        if not self.dry:
+            self.backup(rel)
+            shutil.rmtree(self.path(rel))
+
+    # --- the running window
+
+    def app(self, *args, timeout=20):
+        env = dict(os.environ, HERDR_APP_HOME=self.home)
+        return subprocess.run(["herdr-app", *args], env=env, capture_output=True, text=True, timeout=timeout)
+
+    def running(self):
+        return os.path.exists(self.path("herdr-app.sock")) and self.app("status").returncode == 0
+
+    def activate(self):
+        r = self.app("do", "layout.switch", "--name", LAYOUT)
+        self.say(f"layout.switch {LAYOUT}: {(r.stdout or r.stderr).strip()[:200] or 'ok'}")
+
+    def verify(self):
+        for mod in MODS:
+            r = self.app("check", self.path(f"mods/{mod}"), timeout=60)
+            line = next((l for l in (r.stdout + r.stderr).splitlines() if "check" in l or "rror" in l), "").strip()
+            self.say(f"check {mod}: {'ok' if r.returncode == 0 else 'FAIL ' + line[:300]}")
+            self.ok &= r.returncode == 0
+        if not self.running():
+            self.say("window not running: status not checked")
+            return
+        try:
+            st = json.loads(self.app("status").stdout)
+            self.say(f"status: layout {st.get('layout')}, errors {st.get('errors') or 'none'}")
+            self.ok &= not st.get("errors")
+        except ValueError:
+            self.say("status: unreadable")
+            self.ok = False
+
+
+def sheet_style(button):
+    """A panel button drawn like the shipped tab bar's Files/Changes."""
+    button["content"].setdefault("props", {})["style"] = "sheet"
+    return button
+
+
+def wire_panels(tree):
+    body = find(tree, lambda n: n.get("id") == "panel-body")
+    if body is None:
+        raise SystemExit("layout has no panel-body stack")
+    done = []
+    for panel in PANELS:
+        if not any(c.get("id") == panel["id"] for c in body["children"]):
+            body["children"].append(copy(panel))
+            done.append(f"panel {panel['id']}")
+    return done
+
+
+def wire_buttons(tree):
+    row = find(tree, lambda n: n.get("type") == "row" and any(mod_of(c) in TAB_STRIPS for c in n.get("children", [])))
+    if row is None:
+        return ["WARN no tab-strip row: no panel buttons"]
+    done = []
+    for button in BUTTONS:
+        ids = [c.get("id") for c in row["children"]]
+        if button["id"] in ids:
+            continue
+        anchors = [i for i, c in enumerate(row["children"])
+                   if mod_of(c) in TAB_STRIPS or c.get("id") in {b["id"] for b in BUTTONS}]
+        row["children"].insert(max(anchors) + 1, copy(button))
+        done.append(f"button {button['id']}")
+    return done
+
+
+def rename_retired(tree):
+    """Points blocks of a retired mod at the mod that replaced it, keeping their props and size."""
+    done = []
+    def walk(node):
+        old = mod_of(node)
+        if old in RETIRED_MODS:
+            node["content"]["mod"] = RETIRED_MODS[old]
+            if node.get("id") == old:
+                node["id"] = RETIRED_MODS[old]
+            done.append(f"{old} -> {RETIRED_MODS[old]}")
+        for child in node.get("children", []) or []:
+            walk(child)
+    walk(tree)
+    return done
+
+
+def wire_restore(tree):
+    """restore into the node 'status': a block becomes a row of its old content and the restore block."""
+    if find(tree, lambda n: mod_of(n) == "restore"):
+        return []
+    hit = find_parent(tree, lambda n: n.get("id") == "status")
+    if hit is None:
+        return ["WARN no 'status' node: no restore block"]
+    parent, i = hit
+    node = parent["children"][i]
+    if node.get("type") == "row":
+        node["children"].append(copy(RESTORE_BLOCK))
+    else:
+        inner = {"id": "status-main", "type": "block", "content": node.pop("content")}
+        node.update({"type": "row", "resizable": False, "children": [inner, copy(RESTORE_BLOCK)]})
+    return ["restore in status row"]
+
+
+_VERSION = None
+
+
+def default_person():
+    r = subprocess.run(["id", "-F"], capture_output=True, text=True)
+    full = r.stdout.strip() if r.returncode == 0 else ""
+    return (full.split() or [os.environ.get("USER", "User")])[0]
+
+
+def machine_config_path():
+    """Same rule as bin/herdr_records.py: the person and the optional hierarchy, for every window and the CLI."""
+    if os.environ.get("HERDR_MISSING_PARTS_CONFIG"):
+        return os.environ["HERDR_MISSING_PARTS_CONFIG"]
+    base = os.environ.get("XDG_CONFIG_HOME") or os.path.expanduser("~/.config")
+    return os.path.join(base, "herdr-missing-parts", "config.json")
+
+
+def install_machine_config(args):
+    """Creates the machine config, or sets only the keys given on the command line."""
+    path = machine_config_path()
+    try:
+        cfg = json.load(open(path, encoding="utf-8"))
+    except (OSError, ValueError):
+        cfg = None
+    new = dict(cfg or {})
+    if cfg is None or args.person:
+        new["person"] = args.person or default_person()
+    for key, val in (("root_session", args.root_session), ("lead_prefix", args.lead_prefix)):
+        if val is not None:
+            if val:
+                new[key] = val
+            else:
+                new.pop(key, None)
+    if new == cfg:
+        print(f"config {path}: up to date")
+        return
+    print(f"config {path}: {'written' if cfg is None else 'updated'} {json.dumps(new, ensure_ascii=False)}")
+    if not args.dry_run:
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        with open(path, "w", encoding="utf-8") as fh:
+            fh.write(json.dumps(new, indent=2, ensure_ascii=False) + "\n")
+
+
+def herdr_version():
+    global _VERSION
+    if _VERSION is None:
+        r = subprocess.run(["herdr-app", "--version"], capture_output=True, text=True, timeout=10)
+        _VERSION = (r.stdout.split() or ["?"])[-1]
+    return _VERSION
+
+
+def main():
+    ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    ap.add_argument("windows", nargs="*", metavar="CORE",
+                    help="windows to install into, by core: default is ~/.config/herdr-app, X is ~/.config/herdr-app-X")
+    ap.add_argument("--home", action="append", default=[], metavar="DIR",
+                    help="any other window folder (HERDR_APP_HOME), e.g. ~/.config/herdr-app; its core goes by the folder name")
+    ap.add_argument("--person", help="the name agents see on the panel's messages "
+                    f"(default on first install: your first name, {default_person()})")
+    ap.add_argument("--root-session", help="optional: the agent session that sees every ask (\"\" removes it)")
+    ap.add_argument("--lead-prefix", help="optional: session name prefix of feature coordinators, e.g. \"pm \" (\"\" removes it)")
+    ap.add_argument("--dry-run", action="store_true", help="say what would change, change nothing")
+    ap.add_argument("--activate", action="store_true", help=f"switch the running window to layout {LAYOUT}")
+    ap.add_argument("--wire", metavar="LAYOUT", action="append", default=[],
+                    help="also add panels, buttons and the restore block to this personal layout (e.g. herdr-glass)")
+    ap.add_argument("--prune-legacy", action="store_true",
+                    help="remove the old TUI annotate port: its keys and the <window>/annotate folder (kept in backups)")
+    args = ap.parse_args()
+    targets = [(n, window_home(n)) for n in args.windows] + [(core_of(os.path.expanduser(h)) or h, h) for h in args.home]
+    if not targets:
+        ap.error("name at least one window, or --home DIR")
+    install_machine_config(args)
+    ok = True
+    for name, home in targets:
+        w = Window(name, home, args.dry_run)
+        if w.core is None:
+            w.say("folder is not named herdr-app or herdr-app-<core>: core unknown, skipped")
+            ok = False
+            continue
+        if not os.path.isdir(w.home):
+            w.say(f"no {w.home}: skipped")
+            ok = False
+            continue
+        w.install_mods()
+        w.install_config()
+        w.install_layout()
+        w.retire_mods()
+        for layout in args.wire:
+            w.wire_layout(layout)
+        w.install_keys(args.prune_legacy)
+        w.prune_legacy_dir(args.prune_legacy)
+        if not args.dry_run:
+            if args.activate:
+                if w.running():
+                    w.activate()
+                else:
+                    w.say("window not running: layout not switched")
+            w.verify()
+        if w.backups:
+            w.say(f"backups: {w.backups} item(s) in {os.path.join(w.home, '.product-backups', w.stamp)}")
+        ok &= w.ok
+    sys.exit(0 if ok else 1)
+
+
+if __name__ == "__main__":
+    main()

@@ -1,0 +1,16 @@
+{
+  "place": "none",
+  "title": "Asks",
+  "palette": [
+    {
+      "title": "Toggle Asks panel",
+      "command": "asks.toggle",
+      "words": "asks questions requests agents"
+    },
+    {
+      "title": "Toggle Decisions panel",
+      "command": "asks.toggle-decisions",
+      "words": "decisions agents choices"
+    }
+  ]
+}

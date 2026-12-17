@@ -1,0 +1,6 @@
+{
+  "global": {
+    "cmd-shift-k": "asks.toggle",
+    "cmd-shift-j": "asks.toggle-decisions"
+  }
+}

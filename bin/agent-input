@@ -1,0 +1,237 @@
+#!/usr/bin/env python3
+"""What sits in a Claude Code agent's input box, from a watch-only `hc attach --observe` (never types or resizes).
+
+Prints JSON {"box": bool, "draft": str, "suggestion": str}. `draft` is text a person typed; `suggestion` is
+Claude's grey prompt suggestion (faint text with the cursor at its start), which is not a draft.
+`hc read` gives only plain text, where the two look the same. Stdlib only, Python >= 3.9.
+"""
+from __future__ import annotations
+
+import argparse
+import fcntl
+import json
+import os
+import pty
+import re
+import select
+import signal
+import struct
+import sys
+import termios
+import time
+import unicodedata
+
+ROWS, COLS = 300, 500  # bigger than any real terminal, so its paint never wraps or scrolls here
+# hc attach asks the viewer's colors, cell size and device attributes before it paints.
+QUERY_END = b"\x1b[c"
+QUERY_REPLY = (b"\x1b]10;rgb:ffff/ffff/ffff\x1b\\\x1b]11;rgb:0000/0000/0000\x1b\\"
+               b"\x1b]12;rgb:ffff/ffff/ffff\x1b\\\x1b[6;20;10t\x1b[?62;22c")
+
+
+def capture(terminal: str, core: str, limit: float = 3.0, quiet: float = 0.35) -> bytes:
+    """The first paint of the terminal, as bytes after the display queries."""
+    pid, fd = pty.fork()
+    if pid == 0:
+        env = {k: v for k, v in os.environ.items() if not k.startswith("HC_")}
+        env["HC_SESSION"] = core
+        try:
+            os.execvpe(os.environ.get("HERDR_ASKS_HC", "hc"), ["hc", "attach", "--observe", terminal], env)
+        finally:
+            os._exit(127)
+    buf, start = b"", None
+    try:
+        fcntl.ioctl(fd, termios.TIOCSWINSZ, struct.pack("HHHH", ROWS, COLS, 0, 0))
+        end = time.monotonic() + limit
+        while time.monotonic() < end:
+            ready, _, _ = select.select([fd], [], [], quiet)
+            if not ready:
+                if start is not None and len(buf) > start:
+                    break  # painted, then quiet
+                continue
+            try:
+                chunk = os.read(fd, 65536)
+            except OSError:
+                break
+            if not chunk:
+                break
+            buf += chunk
+            if start is None and QUERY_END in buf:
+                os.write(fd, QUERY_REPLY)
+                start = buf.index(QUERY_END) + len(QUERY_END)
+    finally:
+        try:
+            os.kill(pid, signal.SIGKILL)  # hc attach ignores SIGTERM
+        except ProcessLookupError:
+            pass
+        os.waitpid(pid, 0)
+        os.close(fd)
+    if start is None or len(buf) <= start:
+        raise RuntimeError(f"hc attach {terminal} painted nothing: {buf[-200:].decode('utf-8', 'replace').strip()}")
+    return buf[start:]
+
+
+CSI = re.compile(r"\x1b\[([?>=<]?)([0-9;:]*)([ -/]*)([@-~])")
+STRING = re.compile(r"\x1b[\]P_^X].*?(?:\x07|\x1b\\)", re.S)
+
+
+class Screen:
+    """Just enough of a terminal to replay a paint: cells with a faint flag, and the cursor."""
+
+    def __init__(self):
+        self.cells: dict[tuple[int, int], tuple[str, bool]] = {}
+        self.r = self.c = 0
+        self.faint = False
+        self.saved = (0, 0)
+
+    def put(self, ch: str) -> None:
+        if unicodedata.combining(ch):
+            return
+        w = 2 if unicodedata.east_asian_width(ch) in "WF" else 1
+        if self.c + w > COLS:
+            self.r, self.c = self.r + 1, 0
+        self.cells[(self.r, self.c)] = (ch, self.faint)
+        if w == 2:
+            self.cells[(self.r, self.c + 1)] = ("", self.faint)
+        self.c += w
+
+    def erase(self, r: int, c0: int, c1: int) -> None:
+        for c in range(c0, c1):
+            self.cells.pop((r, c), None)
+
+    def sgr(self, params: str) -> None:
+        parts = params.split(";") if params else ["0"]
+        i = 0
+        while i < len(parts):
+            p = parts[i]
+            head = p.split(":")[0]
+            if head in ("38", "48", "58"):  # colors carry numbers that are not attributes
+                if ":" not in p and i + 1 < len(parts):
+                    i += 2 if parts[i + 1] == "5" else 4 if parts[i + 1] == "2" else 0
+            elif head in ("", "0", "22"):
+                self.faint = False
+            elif head == "2":
+                self.faint = True
+            i += 1
+
+    def csi(self, private: str, params: str, final: str) -> None:
+        if private:
+            return
+        nums = [int(x) if x.isdigit() else 0 for x in params.split(";")] if params else []
+        n = (nums[0] or 1) if nums else 1
+        if final in "Hf":
+            self.r = (nums[0] or 1) - 1 if nums else 0
+            self.c = (nums[1] or 1) - 1 if len(nums) > 1 else 0
+        elif final == "A":
+            self.r = max(0, self.r - n)
+        elif final == "B":
+            self.r += n
+        elif final == "C":
+            self.c += n
+        elif final == "D":
+            self.c = max(0, self.c - n)
+        elif final == "E":
+            self.r, self.c = self.r + n, 0
+        elif final == "F":
+            self.r, self.c = max(0, self.r - n), 0
+        elif final == "G":
+            self.c = n - 1
+        elif final == "d":
+            self.r = n - 1
+        elif final == "K":
+            mode = nums[0] if nums else 0
+            self.erase(self.r, *((self.c, COLS) if mode == 0 else (0, self.c + 1) if mode == 1 else (0, COLS)))
+        elif final == "J":
+            mode = nums[0] if nums else 0
+            if mode in (2, 3):
+                self.cells.clear()
+            else:
+                keep = (lambda rc: rc < (self.r, self.c)) if mode == 0 else (lambda rc: rc > (self.r, self.c))
+                self.cells = {rc: v for rc, v in self.cells.items() if keep(rc)}
+        elif final == "X":
+            self.erase(self.r, self.c, self.c + n)
+        elif final == "m":
+            self.sgr(params)
+
+    def feed(self, text: str) -> None:
+        i = 0
+        while i < len(text):
+            ch = text[i]
+            if ch == "\x1b":
+                m = CSI.match(text, i)
+                if m:
+                    self.csi(m.group(1), m.group(2), m.group(4))
+                    i = m.end()
+                    continue
+                m = STRING.match(text, i)
+                if m:
+                    i = m.end()
+                    continue
+                nxt = text[i + 1:i + 2]
+                if nxt == "7":
+                    self.saved = (self.r, self.c)
+                elif nxt == "8":
+                    self.r, self.c = self.saved
+                i += 3 if nxt in "()*+" and nxt else 2
+                continue
+            if ch == "\r":
+                self.c = 0
+            elif ch == "\n":
+                self.r += 1
+            elif ch == "\b":
+                self.c = max(0, self.c - 1)
+            elif ch == "\t":
+                self.c = (self.c // 8 + 1) * 8
+            elif ch >= " " and ch != "\x7f":
+                self.put(ch)
+            i += 1
+
+    def row(self, r: int) -> list[tuple[int, str, bool]]:
+        return sorted((c, ch, f) for (rr, c), (ch, f) in self.cells.items() if rr == r)
+
+
+def text_of(cells) -> str:
+    return "".join(ch for _, ch, _ in cells)
+
+
+def classify(paint: bytes) -> dict:
+    s = Screen()
+    s.feed(paint.decode("utf-8", "replace"))
+    rows = sorted({r for r, _ in s.cells})
+    prompt = next((r for r in reversed(rows) if text_of(s.row(r)).startswith("❯")
+                   and text_of(s.row(r - 1)).lstrip().startswith("─")), None)
+    if prompt is None:
+        return {"box": False, "draft": "", "suggestion": ""}
+    first = s.row(prompt)
+    start = first[1][0] + 1 if len(first) > 1 and first[1][1] in " \xa0" else first[0][0] + 1
+    content = [(prompt, c, ch, f) for c, ch, f in first if c >= start]
+    r = prompt + 1
+    while r <= (rows[-1] if rows else prompt) and not text_of(s.row(r)).strip().startswith("───"):
+        content += [(r, c, ch, f) for c, ch, f in s.row(r)]
+        r += 1
+    lines: dict[int, list[str]] = {}
+    for rr, _, ch, _ in content:
+        lines.setdefault(rr, []).append(ch)
+    whole = "\n".join("".join(v).rstrip() for _, v in sorted(lines.items())).strip()
+    typed = [ch for _, _, ch, f in content if not f and ch.strip()]
+    faint = [ch for _, _, ch, f in content if f and ch.strip()]
+    # A suggestion is all faint with the cursor at its start; anything else counts as a draft.
+    if not typed and faint and (s.r, s.c) == (prompt, start):
+        return {"box": True, "draft": "", "suggestion": whole}
+    return {"box": True, "draft": whole, "suggestion": ""}
+
+
+def main(argv: list[str] | None = None) -> int:
+    ap = argparse.ArgumentParser(description=__doc__.split("\n")[0])
+    ap.add_argument("terminal")
+    ap.add_argument("--core", required=True)
+    a = ap.parse_args(argv)
+    try:
+        print(json.dumps(classify(capture(a.terminal, a.core)), ensure_ascii=False))
+    except Exception as e:  # one line for the panel
+        print(f"agent-input: {e}", file=sys.stderr)
+        return 1
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

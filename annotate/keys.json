@@ -1,0 +1,6 @@
+{
+  "global": {
+    "cmd-shift-o": "annotate.toggle",
+    "cmd-ctrl-o": "annotate.files"
+  }
+}

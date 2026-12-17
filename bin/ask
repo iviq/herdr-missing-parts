@@ -1,0 +1,413 @@
+#!/usr/bin/env python3
+"""Agents' asks to the person running them: one JSON file per ask, stored per herdr-core core.
+
+Shared core with bin/decide: bin/herdr_records.py.
+Stdlib only, Python >= 3.9 (the herdr-app mod may run it with the system /usr/bin/python3).
+"""
+from __future__ import annotations
+
+import argparse
+import json
+import os  # noqa: F401  (tests patch ask.os)
+import sys
+from datetime import datetime, timedelta, timezone
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from herdr_records import (  # noqa: E402
+    LEAD_PREFIX, PERSON, ROOT_SESSION, Herdr, config_path, is_lead, Kind, RecordError, Store as _Store, age, ancestors, apply_each, bad_strings,
+    bad_timestamps, current_session, guard as _guard, human, in_subtree, is_live, record_in_subtree, live_mark, now_iso,
+    owner_of_caller, owner_session, parent_map, parse_since, parse_ts, resolve_core, run_cli, scope,
+    tab_name, wait_stats,
+)
+
+KINDS = ("question", "request", "command")
+VIA = ("agent", "panel-approve", "panel-reject", "panel-done")
+CLOSED_BY = ("agent", "panel")
+STATUSES = ("open", "answered", "closed")
+AskError = RecordError
+
+
+def _check(rec: dict) -> str | None:
+    bad = bad_strings(rec, ("details", "command", "answer", "dup_of"))
+    if bad:
+        return bad
+    if not isinstance(rec.get("proposals") or [], list):
+        return "proposals is not a list"
+    return bad_timestamps(rec, ("created_at", "answered_at", "closed_at", "muted_at"))
+
+
+# Plain circle: whatever ask holds the next number goes to the archive, open or not.
+ASK = Kind(prefix="A", noun="ask", prog="ask", subdir="asks", seq_dir="", statuses=STATUSES, check=_check,
+           finished=lambda r, now: True)
+
+
+def Store(core: str) -> _Store:
+    return _Store(core, ASK)
+
+
+def norm_id(ask_id: str) -> str:
+    return ASK.norm_id(ask_id)
+
+
+def select(asks: list[dict], status: str) -> list[dict]:
+    return asks if status == "all" else [r for r in asks if r.get("status") == status]
+
+
+# ---------- formatting ----------
+
+def print_rows(rows: list[dict]) -> None:
+    if not rows:
+        print("(no asks)")
+        return
+    for r in rows:
+        owner = owner_session(r) or "?"
+        mark = live_mark(r.get("live"))
+        muted = " (muted)" if r.get("muted_at") else ""
+        print(f"{r['id']:>5}  {r.get('status', '?'):8} {age(r.get('created_at')):>6}  "
+              f"[{owner}{mark}]  {r.get('title', '')}{muted}")
+
+
+def print_one(r: dict) -> None:
+    o = r.get("owner") or {}
+    print(f"{r['id']} «{r.get('title', '')}» — {r.get('kind')}, {r.get('status')}")
+    print(f"owner: {o.get('session') or '?'} ({o.get('terminal') or '-'}, {o.get('where') or '-'}),"
+          f" parent: {r.get('parent') or '-'}, core: {r.get('core')}")
+    print(f"created {r.get('created_at')}  answered {r.get('answered_at') or '-'}"
+          f"  closed {r.get('closed_at') or '-'}")
+    if r.get("details"):
+        print("\n" + r["details"])
+    if r.get("command"):
+        print(f"\ncommand: ! {r['command']}")
+    for i, p in enumerate(r.get("proposals") or [], 1):
+        print(f"proposal {i}: {p}")
+    if r.get("answer") is not None:
+        print(f"\nanswer ({r.get('answered_via')}): {r['answer']}")
+    if r.get("dup_of"):
+        print(f"dup of {r['dup_of']}")
+
+
+# ---------- commands ----------
+
+def cmd_add(a, core: str) -> int:
+    if a.kind == "command" and not a.command:
+        raise AskError("--kind command needs --command")
+    if a.command and a.kind != "command":
+        raise AskError("--command is only for --kind command")
+    owner, parent = owner_of_caller(core, Herdr(core), a.as_session, a.parent, "an ask")
+    rec = Store(core).create({
+        "kind": a.kind, "title": a.title.strip(), "details": a.details,
+        "command": a.command if a.kind == "command" else None,
+        "proposals": a.proposal or [],
+        "owner": owner,
+        "parent": parent,
+        "status": "open", "created_at": now_iso(), "answered_at": None, "closed_at": None,
+        "answer": None, "answered_via": None, "closed_by": None,
+        "dup_of": norm_id(a.dup_of) if a.dup_of else None,
+    })
+    if a.json:
+        print(json.dumps(rec, ensure_ascii=False))
+    else:
+        print(rec["id"])
+    return 0
+
+
+def cmd_list(a, core: str) -> int:
+    hz = Herdr(core)
+    rows = scope(Store(core).all(), core, hz, a.all, a.subtree, a.subtree_flag)
+    rows = [r for r in select(rows, a.status) if a.muted or not r.get("muted_at")]
+    rows = [dict(r, live=is_live(r, hz)) for r in rows]
+    if a.json:
+        print(json.dumps(rows, ensure_ascii=False))
+    else:
+        print_rows(rows)
+        if not rows and a.status != "all":
+            # An agent told "A7 — go with: yes" looks here first; answered asks are not open any more.
+            print("no open asks here; answered and closed too: ask list --status all; one by number: ask show A<N>",
+                  file=sys.stderr)
+    return 0
+
+
+def cmd_show(a, core: str) -> int:
+    hz = Herdr(core)
+    r = Store(core).get(a.id)
+    r["live"] = is_live(r, hz)
+    if a.json:
+        print(json.dumps(r, ensure_ascii=False))
+    else:
+        print_one(r)
+    return 0
+
+
+def cmd_dup(a, core: str) -> int:
+    """Open asks a new ask could duplicate: the feature subtree around this session plus its ancestors' own."""
+    hz = Herdr(core)
+    asks = Store(core).all()
+    me = a.session or current_session(core, hz)
+    if not me:
+        raise AskError("no current session: run inside an agent terminal or pass --session")
+    pm = parent_map(asks, hz)
+    chain = [me, *ancestors(me, pm)]
+    # Highest ancestor below the root session: its subtree is the feature this session belongs to.
+    top = next((s for s in reversed(chain) if s != ROOT_SESSION), me)
+    rows = [r for r in select(asks, "open")
+            if record_in_subtree(r, top, pm, hz)
+            or (r.get("owner") or {}).get("session") in chain]
+    rows = [dict(r, live=is_live(r, hz)) for r in rows]
+    if a.json:
+        print(json.dumps(rows, ensure_ascii=False))
+    else:
+        print_rows(rows)
+    return 0
+
+
+def guard(core: str, ask_id: str, panel: bool) -> None:
+    _guard(core, Store(core), ask_id, panel)
+
+def cmd_answer(a, core: str) -> int:
+    guard(core, a.id, a.via != "agent")
+
+    def fn(r):
+        if r.get("status") == "closed":
+            raise AskError(f"{r['id']} is already closed")
+        r["status"] = "answered"
+        r["answer"] = a.text
+        r["answered_via"] = a.via
+        r["answered_at"] = r.get("answered_at") or now_iso()
+    r = Store(core).update(a.id, fn)
+    print(f"{r['id']} answered")
+    return 0
+
+
+def cmd_close(a, core: str) -> int:
+    guard(core, a.id, a.by == "panel")
+
+    def fn(r):
+        if r.get("status") == "closed":
+            return
+        t = now_iso()
+        # Closing means the person acted on it; if nobody logged an answer, this is when the wait ended.
+        r["answered_at"] = r.get("answered_at") or t
+        r["status"] = "closed"
+        r["closed_at"] = t
+        r["closed_by"] = a.by
+        if a.dup_of:
+            r["dup_of"] = norm_id(a.dup_of)
+    r = Store(core).update(a.id, fn)
+    print(f"{r['id']} closed")
+    return 0
+
+
+def cmd_mute(a, core: str) -> int:
+    """Hide asks from the person's lists without telling the agent; status is unchanged."""
+    def fn(r):
+        if a.cmd == "unmute":
+            if not r.get("muted_at"):
+                return "already unmuted", False
+            r["muted_at"] = None
+            return "unmuted", True
+        if r.get("muted_at"):
+            return "already muted", False
+        if r.get("status") == "closed":
+            raise AskError(f"{r['id']} is already closed")
+        r["muted_at"] = now_iso()
+        return "muted", True
+    return apply_each(core, Store(core), a.ids, a.by == "panel", fn, a.json)
+
+
+def compute_stats(asks: list[dict], since: timedelta, now: datetime) -> dict:
+    cutoff = now - since
+    recent = [r for r in asks if (parse_ts(r.get("created_at")) or now) >= cutoff]
+
+    def waits(rs):
+        out = []
+        for r in rs:
+            c, ans = parse_ts(r.get("created_at")), parse_ts(r.get("answered_at"))
+            # A duplicate closed by its agent is not the person answering.
+            if c and ans and not r.get("dup_of"):
+                out.append((ans - c).total_seconds())
+        return out
+
+    by_owner: dict[str, list[dict]] = {}
+    for r in recent:
+        by_owner.setdefault((r.get("owner") or {}).get("session") or "?", []).append(r)
+    open_now = [r for r in asks if r.get("status") == "open"]
+    return {
+        "since_s": since.total_seconds(),
+        "created": len(recent),
+        "answered": wait_stats(waits(recent)),
+        "by_owner": {s: {**wait_stats(waits(rs)),
+                         "open": sum(1 for r in rs if r.get("status") == "open")}
+                     for s, rs in sorted(by_owner.items())},
+        "open_waiting": sorted(
+            ({"id": r["id"], "title": r.get("title"),
+              "owner": (r.get("owner") or {}).get("session"),
+              "age_s": (now - parse_ts(r["created_at"])).total_seconds()}
+             for r in open_now if r.get("created_at")),
+            key=lambda x: -x["age_s"]),
+    }
+
+
+def cmd_stats(a, core: str) -> int:
+    st = compute_stats(Store(core).all(archived=True), parse_since(a.since), datetime.now(timezone.utc))
+    if a.json:
+        print(json.dumps(st, ensure_ascii=False))
+        return 0
+
+    def fmt(w):
+        if not w["n"]:
+            return "no answered asks"
+        return f"median {human(w['median_s'])}, p90 {human(w['p90_s'])} (n={w['n']})"
+
+    print(f"core {core}, last {a.since}: {st['created']} asks; wait for {PERSON}: {fmt(st['answered'])}")
+    for s, w in st["by_owner"].items():
+        print(f"  {s}: {fmt(w)}; open {w['open']}")
+    if st["open_waiting"]:
+        print("waiting now:")
+        for o in st["open_waiting"]:
+            print(f"  {o['id']} «{o['title']}» [{o['owner'] or '?'}] {human(o['age_s'])}")
+    return 0
+
+
+def cmd_label_parents(a, core: str) -> int:
+    if not ROOT_SESSION and not LEAD_PREFIX:
+        raise AskError(f"label-parents needs root_session or lead_prefix in {config_path()}")
+    hz = Herdr(core, deadline_s=30)
+    if not hz.available():
+        raise AskError(f"core {core} is not running; nothing to label")
+    hz.terminals()
+    if not hz.complete or hz._unknown:
+        raise AskError(f"core {core}: hc did not list every terminal in time; try again")
+    terms = [t for t in hz.terminals() if t.get("agent") == "claude-code"]
+    plan = []
+    for t in terms:
+        lb = t["labels"]
+        s = t["session"]
+        if lb.get("parent") or s == ROOT_SESSION:
+            continue
+        if not s:
+            plan.append((t, None, "no session name: skip"))
+            continue
+        if is_lead(s):
+            plan.append((t, ROOT_SESSION, "coordinator"))
+            continue
+        space = lb.get("herdr.space")
+        coords = [c for c in terms if c is not t and space
+                  and c["labels"].get("herdr.space") == space
+                  and is_lead(c["session"])]
+        if len(coords) == 1:
+            plan.append((t, coords[0]["session"], "coordinator of its space"))
+        elif coords:
+            plan.append((t, None, "several coordinators in space: "
+                         + ", ".join(c["session"] for c in coords)))
+        else:
+            plan.append((t, ROOT_SESSION, "no coordinator in its space"))
+    if not plan:
+        print("nothing to propose: every live Claude terminal has `parent` or is the root session")
+        return 0
+    for t, p, why in plan:
+        s = t["session"] or "?"
+        target = f'parent="{p}"' if p else "(skip)"
+        print(f"{t['address']:>5}  {s:40} {target:34} {why}  [{t.get('where') or '-'}]")
+    if not a.apply:
+        print("\ndry run; nothing labelled")
+        return 0
+    failed = 0
+    for t, p, _ in plan:
+        if not p:
+            continue
+        state, now = hz.recheck(t["address"])
+        if state == "error":
+            failed += 1
+            print(f"{t['address']}: could not re-read it before labelling", file=sys.stderr)
+            continue
+        if state == "gone":
+            print(f"{t['address']}: gone since the scan; left as is")
+            continue
+        if now["labels"].get("claude_session") != t["labels"].get("claude_session") \
+                or now["labels"].get("parent"):
+            print(f"{t['address']}: changed since the scan (new session or parent set); left as is")
+            continue
+        res = hz.run("label", t["address"], f"parent={p}")
+        if not res or res.returncode != 0:
+            failed += 1
+            err = (res.stderr.strip() if res else "hc did not answer") or f"exit {res.returncode}"
+            print(f"{t['address']}: label failed: {err}", file=sys.stderr)
+    print(f"\nlabels applied, {failed} failed" if failed else "\nlabels applied")
+    return 1 if failed else 0
+
+
+def build_parser() -> argparse.ArgumentParser:
+    ap = argparse.ArgumentParser(prog="ask", description=f"Agents' asks to {PERSON}, per herdr-core core.")
+    ap.add_argument("--core", help="core name (default: like hc — HC_SESSION, then terminal socket)")
+    sub = ap.add_subparsers(dest="cmd", required=True)
+
+    p = sub.add_parser("add", help="file a new ask; prints A<N>")
+    p.add_argument("--kind", required=True, choices=KINDS)
+    p.add_argument("--title", required=True)
+    p.add_argument("--details", required=True,
+                   help=f"short lines, one per line: what you need from {PERSON}, why, what was checked, "
+                        "where things are — not one paragraph (the panel renders line breaks)")
+    p.add_argument("--command")
+    p.add_argument("--proposal", action="append")
+    p.add_argument("--dup-of")
+    p.add_argument("--as", dest="as_session", help="owner session when not run from its terminal (fixtures)")
+    p.add_argument("--parent", help="override the parent session (default: own `parent` label)")
+    p.add_argument("--json", action="store_true")
+
+    p = sub.add_parser("list", help="list asks")
+    p.add_argument("--subtree", nargs="?", const="", default=None, metavar="SESSION")
+    p.add_argument("--all", action="store_true", help="whole core")
+    p.add_argument("--status", choices=("open", "all"), default="open")
+    p.add_argument("--muted", action="store_true", help="include muted asks")
+    p.add_argument("--json", action="store_true")
+
+    p = sub.add_parser("show")
+    p.add_argument("id")
+    p.add_argument("--json", action="store_true")
+
+    p = sub.add_parser("dup", help="open asks around this session: check before add")
+    p.add_argument("--session")
+    p.add_argument("--json", action="store_true")
+
+    p = sub.add_parser("answer")
+    p.add_argument("id")
+    p.add_argument("--text", required=True)
+    p.add_argument("--via", choices=VIA, default="agent")
+
+    p = sub.add_parser("close")
+    p.add_argument("id")
+    p.add_argument("--by", choices=CLOSED_BY, default="agent")
+    p.add_argument("--dup-of")
+
+    for name, what in (("mute", f"hide from {PERSON}'s lists; the agent is not told"), ("unmute", "show again")):
+        p = sub.add_parser(name, help=what)
+        p.add_argument("ids", nargs="+", metavar="ID")
+        p.add_argument("--by", choices=CLOSED_BY, default="agent")
+        p.add_argument("--json", action="store_true", help="per-id results")
+
+    p = sub.add_parser("stats", help=f"how long {PERSON} keeps agents waiting")
+    p.add_argument("--since", default="7d")
+    p.add_argument("--json", action="store_true")
+
+    p = sub.add_parser("label-parents", help="propose `parent` labels for live Claude terminals")
+    g = p.add_mutually_exclusive_group()
+    g.add_argument("--dry-run", action="store_true", default=True)
+    g.add_argument("--apply", action="store_true")
+    return ap
+
+
+def main(argv: list[str] | None = None) -> int:
+    a = build_parser().parse_args(argv)
+    if a.cmd == "list":
+        # `--subtree` alone means the current session's subtree.
+        a.subtree_flag = a.subtree == ""
+        a.subtree = a.subtree or None
+    cmds = {"add": cmd_add, "list": cmd_list, "show": cmd_show, "dup": cmd_dup,
+            "answer": cmd_answer, "close": cmd_close, "mute": cmd_mute, "unmute": cmd_mute,
+            "stats": cmd_stats, "label-parents": cmd_label_parents}
+    return run_cli("ask", lambda: cmds[a.cmd](a, resolve_core(a.core)))
+
+
+if __name__ == "__main__":
+    sys.exit(main())

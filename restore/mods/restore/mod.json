@@ -1,0 +1,16 @@
+{
+  "place": "none",
+  "title": "Restore",
+  "palette": [
+    {
+      "title": "Restore agents from the last snapshot",
+      "command": "restore.restore",
+      "words": "restore reboot resume agents snapshot"
+    },
+    {
+      "title": "Save a snapshot of the agents now",
+      "command": "restore.snapshot",
+      "words": "snapshot save agents reboot"
+    }
+  ]
+}

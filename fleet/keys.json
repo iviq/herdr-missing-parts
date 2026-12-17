@@ -1,0 +1,8 @@
+{
+  "global": {
+    "cmd-shift-k": "asks.toggle",
+    "cmd-shift-j": "asks.toggle-decisions",
+    "cmd-shift-o": "annotate.toggle",
+    "cmd-ctrl-o": "annotate.files"
+  }
+}

@@ -1,0 +1,26 @@
+{
+  "place": "none",
+  "title": "Annotate",
+  "palette": [
+    {
+      "title": "Toggle Annotate panel",
+      "command": "annotate.toggle",
+      "words": "annotate comment review reply"
+    },
+    {
+      "title": "Annotate: pick a reply",
+      "command": "annotate.menu",
+      "words": "annotate reply replies last answer"
+    },
+    {
+      "title": "Annotate: pick a file",
+      "command": "annotate.files",
+      "words": "annotate file open browse"
+    },
+    {
+      "title": "Annotate: open the file path in the clipboard",
+      "command": "annotate.open-clipboard",
+      "words": "annotate file clipboard path"
+    }
+  ]
+}

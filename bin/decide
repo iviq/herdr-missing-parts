@@ -1,0 +1,341 @@
+#!/usr/bin/env python3
+"""Decisions agents made without the person running them: one JSON file per decision, stored per herdr-core core.
+
+Shared core with bin/ask: bin/herdr_records.py. Stdlib only, Python >= 3.9.
+"""
+from __future__ import annotations
+
+import argparse
+import json
+import re
+import sys
+from datetime import datetime, timedelta, timezone
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from herdr_records import (  # noqa: E402
+    PERSON, Herdr, Kind, RecordError, Store as _Store, age, apply_each, bad_strings, bad_timestamps, guard,
+    human, is_live, live_mark, now_iso, owner_of_caller, owner_session, parse_since, parse_ts,
+    resolve_core, run_cli, scope,
+)
+
+STATUSES = ("logged", "rejected", "reverted", "superseded")
+OPEN = ("logged", "rejected")
+WHEN_TO_LOG = f"""\
+when to log: a choice made WITHOUT {PERSON} that they might have made differently —
+  (1) an approach picked from real alternatives; (2) a departure from the brief: narrowed,
+  postponed, WON'T FIX, accepted limitation; (3) your own default for an open question of the brief;
+  (4) something irreversible within what you were allowed to do. Not: steps of the brief, naming,
+  fixing your own mistakes, what {PERSON} confirmed, what waits for them (that is `ask`). ~0-3 per task."""
+
+
+def _check(rec: dict) -> str | None:
+    bad = bad_strings(rec, ("decided", "why", "rollback", "supersedes", "revert_note"))
+    if bad:
+        return bad
+    for k in ("rejected", "touches"):
+        v = rec.get(k)
+        if v is not None and not (isinstance(v, list) and all(isinstance(x, str) for x in v)):
+            return f"{k} is not a list of strings"
+    if not isinstance(rec.get("irreversible", False), bool):
+        return "irreversible is not a boolean"
+    return bad_timestamps(rec, ("created_at", "muted_at", "explain_requested_at", "rejected_at",
+                                "reverted_at"))
+
+
+
+
+def _finished(r: dict, now: datetime) -> bool:
+    """Any decision gives its number up when the circle comes back to it ."""
+    return True
+
+
+DECISION = Kind(prefix="D", noun="decision", prog="decide", subdir="decisions", seq_dir="decisions",
+                statuses=STATUSES, check=_check, finished=_finished)
+
+
+def Store(core: str) -> _Store:
+    return _Store(core, DECISION)
+
+
+def parse_rollback(text: str) -> tuple[str, bool]:
+    """(rollback, irreversible): `irreversible: <why>` marks a decision that cannot be undone."""
+    text = text.strip()
+    if not text:
+        raise RecordError("--rollback is empty: say how to undo it, or `irreversible: <why>`")
+    m = re.match(r"(?i)^irreversible\s*:(.*)$", text, re.S)
+    if m and not m.group(1).strip():
+        raise RecordError("`irreversible:` needs a reason after the colon")
+    return text, bool(m)
+
+
+# ---------- formatting ----------
+
+def print_rows(rows: list[dict]) -> None:
+    if not rows:
+        print("(no decisions)")
+        return
+    for r in rows:
+        tags = "".join([" (irreversible)" if r.get("irreversible") else "",
+                        " — rolling back…" if r.get("status") == "rejected" else "",
+                        " (muted)" if r.get("muted_at") else ""])
+        print(f"{r['id']:>5}  {r.get('status', '?'):10} {age(r.get('created_at')):>6}  "
+              f"[{owner_session(r) or '?'}{live_mark(r.get('live'))}]  {r.get('title', '')}{tags}")
+
+
+def print_one(r: dict) -> None:
+    o = r.get("owner") or {}
+    print(f"{r['id']} «{r.get('title', '')}» — {r.get('status')}"
+          + (", irreversible" if r.get("irreversible") else ""))
+    print(f"owner: {o.get('session') or '?'} ({o.get('terminal') or '-'}, {o.get('where') or '-'}),"
+          f" parent: {r.get('parent') or '-'}, core: {r.get('core')}")
+    stamps = [f"{k} {r[k + '_at']}" for k in ("created", "explain_requested", "rejected", "reverted", "muted")
+              if r.get(k + "_at")]
+    print("  ".join(stamps))
+    print(f"\ndecided: {r.get('decided', '')}\nwhy: {r.get('why', '')}")
+    for x in r.get("rejected") or []:
+        print(f"rejected: {x}")
+    for x in r.get("touches") or []:
+        print(f"touches: {x}")
+    print(f"rollback: {r.get('rollback', '')}")
+    if r.get("supersedes"):
+        print(f"supersedes {r['supersedes']}")
+    if r.get("revert_note"):
+        print(f"\nreverted: {r['revert_note']}")
+
+
+def with_live(rows: list[dict], hz: Herdr) -> list[dict]:
+    return [dict(r, live=is_live(r, hz)) for r in rows]
+
+
+# ---------- commands ----------
+
+def cmd_add(a, core: str) -> int:
+    for k in ("title", "decided", "why"):
+        if not getattr(a, k).strip():
+            raise RecordError(f"--{k} is empty")
+    rollback, irreversible = parse_rollback(a.rollback)
+    store = Store(core)
+    owner, parent = owner_of_caller(core, Herdr(core), a.as_session, a.parent, "a decision")
+    old = DECISION.norm_id(a.supersedes) if a.supersedes else None
+    if old:
+        guard(core, store, old, panel=False)
+    fields = {
+        "title": a.title.strip(), "decided": a.decided, "why": a.why,
+        "rejected": a.rejected or [], "touches": a.touch or [],
+        "rollback": rollback, "irreversible": irreversible, "supersedes": old,
+        "owner": owner, "parent": parent, "status": "logged",
+        "created_at": now_iso(), "muted_at": None, "explain_requested_at": None,
+        "rejected_at": None, "reverted_at": None, "revert_note": None,
+    }
+    with store.lock():
+        if old:
+            st = store.get(old)["status"]
+            if st != "logged":
+                raise RecordError(f"{old} is {st}: only a logged decision can be superseded")
+        rec = store.create_locked(fields, keep=(old,) if old else ())
+        if old:
+            store.update_locked(old, lambda r: r.update(status="superseded"))
+    print(json.dumps(rec, ensure_ascii=False) if a.json else rec["id"])
+    return 0
+
+
+def select(recs: list[dict], status: str, muted: bool) -> list[dict]:
+    want = STATUSES if status == "all" else OPEN if status == "open" else (status,)
+    return [r for r in recs if r.get("status") in want and (muted or not r.get("muted_at"))]
+
+
+def cmd_list(a, core: str) -> int:
+    hz = Herdr(core)
+    rows = scope(Store(core).all(), core, hz, a.all, a.subtree, a.subtree_flag)
+    rows = with_live(select(rows, a.status, a.muted), hz)
+    if a.json:
+        print(json.dumps(rows, ensure_ascii=False))
+    else:
+        print_rows(rows)
+    return 0
+
+
+def cmd_show(a, core: str) -> int:
+    r = with_live([Store(core).get(a.id)], Herdr(core))[0]
+    if a.json:
+        print(json.dumps(r, ensure_ascii=False))
+    else:
+        print_one(r)
+    return 0
+
+
+def transition(core: str, rec_id: str, panel: bool, fn) -> int:
+    """Apply fn(rec) -> message under the lock; fn returns ("already …", False) for a no-op."""
+    return apply_each(core, Store(core), [rec_id], panel, fn)
+
+
+def cmd_reject(a, core: str) -> int:
+    def fn(r):
+        if r["status"] == "rejected":
+            return "already rejected", False
+        if r["status"] != "logged":
+            raise RecordError(f"{r['id']} is {r['status']}: only a logged decision can be rejected")
+        r["status"], r["rejected_at"] = "rejected", now_iso()
+        return "rejected", True
+    return transition(core, a.id, True, fn)
+
+
+def cmd_explain(a, core: str) -> int:
+    def fn(r):
+        if r.get("explain_requested_at"):
+            return f"already asked to explain at {r['explain_requested_at']}", False
+        r["explain_requested_at"] = now_iso()
+        return "explain requested", True
+    return transition(core, a.id, True, fn)
+
+
+def cmd_mute(a, core: str) -> int:
+    def fn(r):
+        if a.cmd == "unmute":
+            if not r.get("muted_at"):
+                return "already unmuted", False
+            r["muted_at"] = None
+            return "unmuted", True
+        if r.get("muted_at"):
+            return "already muted", False
+        r["muted_at"] = now_iso()
+        return "muted", True
+    return apply_each(core, Store(core), a.ids, True, fn, a.json)
+
+
+def cmd_reverted(a, core: str) -> int:
+    if not a.text.strip():
+        raise RecordError("--text is empty: say what you undid")
+
+    def fn(r):
+        if r["status"] == "reverted":
+            return "already reverted", False
+        if r["status"] != "rejected":
+            raise RecordError(f"{r['id']} is {r['status']}: only a rejected decision can be reverted")
+        r["status"], r["reverted_at"], r["revert_note"] = "reverted", now_iso(), a.text
+        return "reverted", True
+    return transition(core, a.id, False, fn)
+
+
+def compute_stats(recs: list[dict], since: timedelta, now: datetime) -> dict:
+    cutoff = now - since
+    recent = [r for r in recs if (parse_ts(r.get("created_at")) or now) >= cutoff]
+
+    def summary(rs: list[dict]) -> dict:
+        n = len(rs)
+        by = {s: sum(1 for r in rs if r.get("status") == s) for s in STATUSES}
+        said_no = by["rejected"] + by["reverted"]
+        muted = sum(1 for r in rs if r.get("muted_at"))
+        return {"n": n, "by_status": by, "muted": muted,
+                "explain_requested": sum(1 for r in rs if r.get("explain_requested_at")),
+                "irreversible": sum(1 for r in rs if r.get("irreversible")),
+                "share_rejected": said_no / n if n else None,
+                "share_ignored": muted / n if n else None}
+
+    by_owner: dict[str, list[dict]] = {}
+    for r in recent:
+        by_owner.setdefault(owner_session(r) or "?", []).append(r)
+    rolling_back = [r for r in recs if r.get("status") == "rejected" and r.get("rejected_at")]
+    return {
+        "since_s": since.total_seconds(),
+        "total": summary(recent),
+        "by_owner": {s: summary(rs) for s, rs in sorted(by_owner.items())},
+        "awaiting_revert": sorted(
+            ({"id": r["id"], "title": r.get("title"), "owner": owner_session(r),
+              "age_s": (now - parse_ts(r["rejected_at"])).total_seconds()} for r in rolling_back),
+            key=lambda x: -x["age_s"]),
+    }
+
+
+def cmd_stats(a, core: str) -> int:
+    st = compute_stats(Store(core).all(archived=True), parse_since(a.since), datetime.now(timezone.utc))
+    if a.json:
+        print(json.dumps(st, ensure_ascii=False))
+        return 0
+
+    def fmt(s):
+        if not s["n"]:
+            return "none"
+        return (f"{s['n']} decisions, rejected {s['share_rejected']:.0%}, ignored {s['share_ignored']:.0%}"
+                f", explain asked {s['explain_requested']}")
+
+    print(f"core {core}, last {a.since}: {fmt(st['total'])}")
+    for s, w in st["by_owner"].items():
+        print(f"  {s}: {fmt(w)}")
+    if st["awaiting_revert"]:
+        print("rejected, not yet reverted:")
+        for o in st["awaiting_revert"]:
+            print(f"  {o['id']} «{o['title']}» [{o['owner'] or '?'}] {human(o['age_s'])}")
+    return 0
+
+
+def build_parser() -> argparse.ArgumentParser:
+    ap = argparse.ArgumentParser(
+        prog="decide", formatter_class=argparse.RawDescriptionHelpFormatter,
+        description=f"Decisions agents made without {PERSON}, per herdr-core core. {PERSON} sees them in the "
+                    "Decisions panel and can reject one; then roll it back and run `decide reverted`.",
+        epilog=WHEN_TO_LOG)
+    ap.add_argument("--core", help="core name (default: like hc — HC_SESSION, then terminal socket)")
+    sub = ap.add_subparsers(dest="cmd", required=True)
+
+    p = sub.add_parser("add", help="log a decision; prints D<N>", epilog=WHEN_TO_LOG,
+                       formatter_class=argparse.RawDescriptionHelpFormatter)
+    p.add_argument("--title", required=True, help="one line")
+    p.add_argument("--decided", required=True, help="what was decided; short lines, not one paragraph")
+    p.add_argument("--why", required=True, help="why; short lines, not one paragraph")
+    p.add_argument("--rejected", action="append", metavar="OPTION — WHY", help="an option you dropped (repeatable)")
+    p.add_argument("--touch", action="append", metavar="FILE|PR|BRANCH", help="what it touches (repeatable)")
+    p.add_argument("--rollback", required=True, help="how to undo it, or `irreversible: <why>`")
+    p.add_argument("--supersedes", metavar="D<N>", help="this replaces an earlier logged decision")
+    p.add_argument("--as", dest="as_session", help="owner session when not run from its terminal (fixtures)")
+    p.add_argument("--parent", help="override the parent session (default: own `parent` label)")
+    p.add_argument("--json", action="store_true")
+
+    p = sub.add_parser("list", help="list decisions (default: logged and rejected, not muted)")
+    p.add_argument("--subtree", nargs="?", const="", default=None, metavar="SESSION")
+    p.add_argument("--all", action="store_true", help="whole core")
+    p.add_argument("--status", choices=("open", "all", *STATUSES), default="open")
+    p.add_argument("--muted", action="store_true", help="include muted decisions")
+    p.add_argument("--json", action="store_true")
+
+    p = sub.add_parser("show")
+    p.add_argument("id")
+    p.add_argument("--json", action="store_true")
+
+    p = sub.add_parser("reverted", help=f"confirm you rolled back a decision {PERSON} rejected")
+    p.add_argument("id")
+    p.add_argument("--text", required=True, help="what you undid")
+
+    p = sub.add_parser("stats", help="how many decisions, share rejected / ignored (the noise metric)")
+    p.add_argument("--since", default="7d")
+    p.add_argument("--json", action="store_true")
+
+    for name, via, what in (("reject", "panel-reject", f"{PERSON}: we don't need this"),
+                            ("explain", "panel-explain", f"{PERSON} asked the agent to explain"),
+                            ("mute", "panel", f"hide from {PERSON}'s lists; the agent is not told"),
+                            ("unmute", "panel", "show again")):
+        p = sub.add_parser(name, help=f"panel only: {what}")
+        if name in ("mute", "unmute"):
+            p.add_argument("ids", nargs="+", metavar="ID")
+            p.add_argument("--json", action="store_true", help="per-id results")
+        else:
+            p.add_argument("id")
+        p.add_argument("--via", required=True, choices=(via,))
+    return ap
+
+
+def main(argv: list[str] | None = None) -> int:
+    a = build_parser().parse_args(argv)
+    if a.cmd == "list":
+        # `--subtree` alone means the current session's subtree.
+        a.subtree_flag = a.subtree == ""
+        a.subtree = a.subtree or None
+    cmds = {"add": cmd_add, "list": cmd_list, "show": cmd_show, "reverted": cmd_reverted,
+            "stats": cmd_stats, "reject": cmd_reject, "explain": cmd_explain,
+            "mute": cmd_mute, "unmute": cmd_mute}
+    return run_cli("decide", lambda: cmds[a.cmd](a, resolve_core(a.core)))
+
+
+if __name__ == "__main__":
+    sys.exit(main())
