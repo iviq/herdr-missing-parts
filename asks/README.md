@@ -9,6 +9,8 @@ answers, so most asks take one click, and your answer is typed into its terminal
 agents made without asking you, with why, what they rejected and how to undo it: your hand on the pulse
 without reading every terminal. Agents file both with two small CLIs, `ask` and `decide`.
 
+![Asks & Decisions demo: one click on a proposed answer reaches the agent, then the Decisions panel](../docs/asks.gif)
+
 - Asks panel (⌘⇧K) with one-click answers the agent proposed
 - Decisions panel (⌘⇧J): calls made without you, with rollback
 - Badges with open counts on the tab-bar buttons

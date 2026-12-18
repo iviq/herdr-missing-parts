@@ -9,6 +9,8 @@ It is Herdr's own `main` layout with three changes: an Agents sidebar that keeps
 **Asks**, **Decisions** and **Annotate** buttons in the tab bar, and a bottom bar that brings your agents back
 after a reboot.
 
+![Fleet demo: two feature spaces start, their agents work, ask and decide; the sidebar shows each agent's state and its open asks and decisions](../docs/fleet.gif)
+
 - Agents grouped by feature, not by repo or status, in the order you set
 - Working, needs you, done (green until you look), idle, background jobs at a glance
 - Open asks and decisions counted on every agent row

@@ -8,6 +8,8 @@ Open the agent's last reply, an earlier one, or any file in its folder. Select t
 "looks good" or ask to delete it, collect several, and **Send** them to the agent as one message, each quote
 with its line. No more copying text into the agent's prompt to answer it.
 
+![Annotate demo: select passages of an agent's reply, comment or mark them looks good, and send them as one message](../docs/annotate.gif)
+
 - ⌘⇧O: the agent's last reply; ⌘⌃O: pick a reply or a file
 - Comment, looks good or delete on any selection
 - All comments go to the agent as one message
