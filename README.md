@@ -22,12 +22,10 @@ agent adds it) and a `preview.png`, as herdr.dev's gallery expects.
 sits on top, its workers under it, even when they work in different repos. Colors and marks say who works,
 who needs you, who is done; with Asks & Decisions installed, every agent shows its open asks and decisions.
 
-<img src="docs/fleet-sidebar.png" width="268" alt="Sidebar: spaces named after features, agents grouped under them with states and badges">
+![Fleet: two feature spaces start, their agents work, ask and decide; the sidebar shows each agent's state and its open asks and decisions](docs/fleet.gif)
 
 **Asks**: what agents need from you. The agent proposes the answers itself, so most asks take one click, and
 the click types the answer into that agent's terminal. Here a feature lead sees its whole feature.
-
-<img src="docs/asks-panel.png" width="408" alt="Asks panel with two open asks and their proposed answers">
 
 **Decisions**: the calls agents made without asking you, each with why, what they rejected and how to undo it.
 You keep your hand on the pulse without reading every terminal, and undo what you would have decided otherwise.
@@ -35,13 +33,13 @@ You keep your hand on the pulse without reading every terminal, and undo what yo
 With Fleet, the counts sit on every agent, and your main agent (the `root_session` in the config) sees every
 ask and decision in the window, a feature lead sees its feature.
 
-<img src="docs/decisions-panel.png" width="408" alt="Decisions panel with two decisions">
+![Asks & Decisions: one click on a proposed answer types it into the agent's terminal, and the agent carries on; then the Decisions panel](docs/asks.gif)
 
 **Annotate**: review an agent's replies and the documents it writes, like a pull request. Select a passage,
 comment on it, mark it "looks good" or ask to delete it; every comment goes to the agent as one message, each
 with its quote and line. No more copying text into the agent's prompt.
 
-<img src="docs/annotate-document.png" width="408" alt="Annotate panel: a plan the agent wrote, with highlighted passages, an open comment form and three saved comments">
+![Annotate: select passages of an agent's reply, comment or mark them looks good, and send them as one message](docs/annotate.gif)
 
 Pick what to review: the agent's last reply (⌘⇧O), an earlier one, or any file in its folder (⌘⌃O).
 
