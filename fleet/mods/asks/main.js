@@ -691,8 +691,8 @@ export default class Asks extends View {
     const head = h_flex().id(`ask-${a.id}`).px(8).py(5).gap(10).items_start().rounded(8).cursor_pointer()
       .when(indent && !isOpen, el => el.ml(12)).hover(s => s.bg(t.hover))
       .on_click((_e, cx) => this.toggle(a, cx))
-      // Fixed width keeps titles aligned from A1 to A999.
-      .child(div().flex_none().w(24).pt(1).text_size(11).text_color(t.dim).child(a.id))
+      // Titles stay aligned up to A999; a longer id widens its column instead of wrapping.
+      .child(div().flex_none().min_w(30).whitespace_nowrap().pt(1).text_size(11).text_color(t.dim).child(a.id))
       // The default UI font ignores weight; naming the system font makes semibold apply.
       .child(div().flex_1().min_w(0).when(!isOpen, el => el.truncate()).when(isOpen, el => el.font_family(".SystemUIFont").font_semibold()).text_color(a.muted_at ? t.dim : live ? t.foreground : t.muted).child(a.title ?? ""))
       .child(div().flex_none().pt(1).text_size(11).text_color(copied ? t.done : a.irreversible && live ? t.working : t.dim).child(meta));
